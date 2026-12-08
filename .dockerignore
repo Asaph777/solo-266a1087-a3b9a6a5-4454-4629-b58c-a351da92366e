@@ -2,6 +2,8 @@
 .gitignore
 __pycache__/
 *.pyc
+.pydeps/
+.venv/
 samples/
 scripts/
 README.md

@@ -3,9 +3,20 @@
 Recovery runs in two phases:
 
 1. ``startup_scan`` (synchronous, before the API serves traffic): every
-   WAL file is scanned once, the actual bytes read are counted, a torn
-   tail (half-written record) is detected and truncated so future
-   appends never land behind garbage. Parsed records are kept in memory.
+   WAL file is scanned once and the actual bytes read are counted. Two
+   kinds of damage are handled:
+
+   * a **corrupt mid-file record** (intact header/length, bad CRC) is
+     skipped while scanning continues, so good records after it are
+     still recovered. A byte-for-byte copy of the original WAL is kept
+     under ``quarantine/`` and the live WAL is rewritten without the
+     corrupt records;
+   * a **torn tail** (unparseable/truncated bytes at EOF) is truncated
+     so future appends never land behind garbage.
+
+   Damage metadata (corrupt version, its start offset inside the
+   original file, quarantine copy name) is persisted next to the WAL as
+   a JSON sidecar, so it remains queryable after later restarts.
 
 2. ``_replay`` (async, per station, pausable): the parsed records are
    applied to in-memory state one by one. A record is applied only if
@@ -34,6 +45,9 @@ STATION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 STATE_READY = "ready"
 STATE_RECOVERING = "recovering"
 
+SIDECAR_SUFFIX = ".corrupt.json"
+QUARANTINE_DIR = "quarantine"
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -45,12 +59,14 @@ class RecoveryInfo:
     paused: bool = False
     file_size_bytes: int = 0
     bytes_read: int = 0  # actual disk bytes read during the startup scan
-    valid_bytes: int = 0
+    valid_bytes: int = 0  # sum of valid record lengths (compacted WAL size)
     torn_tail_bytes: int = 0
     records_found: int = 0
     records_applied: int = 0
     records_skipped: int = 0  # valid records not applied (older than visible)
     wal_max_version: int = 0
+    corrupt_records: list = field(default_factory=list)  # this scan
+    corruptions: list = field(default_factory=list)  # sidecar, all restarts
     started_at: str | None = None
     finished_at: str | None = None
 
@@ -69,6 +85,8 @@ class RecoveryInfo:
                 0, self.records_found - self.records_applied - self.records_skipped
             ),
             "wal_max_version": self.wal_max_version,
+            "corrupt_records": self.corrupt_records,
+            "corruptions": self.corruptions,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
@@ -103,6 +121,8 @@ class Store:
     ) -> None:
         self.wal_dir = os.path.join(data_dir, "wal")
         os.makedirs(self.wal_dir, exist_ok=True)
+        self.quarantine_dir = os.path.join(self.wal_dir, QUARANTINE_DIR)
+        os.makedirs(self.quarantine_dir, exist_ok=True)
         self.replay_start_delay_s = replay_start_delay_s
         self.replay_record_delay_s = replay_record_delay_s
         self.write_chunk_bytes = write_chunk_bytes
@@ -112,6 +132,9 @@ class Store:
     # ---------------------------------------------------------- helpers
     def wal_path(self, station_id: str) -> str:
         return os.path.join(self.wal_dir, f"{station_id}.wal")
+
+    def sidecar_path(self, station_id: str) -> str:
+        return os.path.join(self.wal_dir, f"{station_id}.wal{SIDECAR_SUFFIX}")
 
     def get_or_create(self, station_id: str) -> StationState:
         st = self._stations.get(station_id)
@@ -126,15 +149,44 @@ class Store:
     def stations(self) -> dict[str, StationState]:
         return dict(self._stations)
 
+    def _load_sidecar(self, station_id: str) -> list:
+        path = self.sidecar_path(station_id)
+        if not os.path.exists(path):
+            return []
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            entries = data.get("corruptions", [])
+            return entries if isinstance(entries, list) else []
+        except (OSError, ValueError):
+            log.exception("unreadable corruption sidecar station=%s", station_id)
+            return []
+
+    def _write_sidecar(self, station_id: str, entries: list) -> None:
+        path = self.sidecar_path(station_id)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(
+                {"station_id": station_id, "corruptions": entries},
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        wal.fsync_dir(self.wal_dir)
+
     # --------------------------------------------------------- recovery
     def startup_scan(self) -> None:
-        """Scan every WAL once, truncate torn tails, queue replay records."""
+        """Scan every WAL once, handle damage, queue replay records."""
         for name in sorted(os.listdir(self.wal_dir)):
             if not name.endswith(".wal"):
                 continue
             station_id = name[: -len(".wal")]
             st = self.get_or_create(station_id)
-            result = wal.scan(self.wal_path(station_id))
+            path = self.wal_path(station_id)
+            result = wal.scan(path)
             rec = st.recovery
             rec.state = STATE_RECOVERING
             rec.paused = False
@@ -144,20 +196,66 @@ class Store:
             rec.torn_tail_bytes = result.torn_tail_bytes
             rec.records_found = len(result.records)
             rec.wal_max_version = result.max_version
+            rec.corrupt_records = [
+                {
+                    "version": cor.version,
+                    "offset": cor.offset,
+                    "length": cor.length,
+                    "reason": cor.reason,
+                }
+                for cor in result.corrupt_records
+            ]
             rec.started_at = _now_iso()
             st.version_counter = result.max_version
             st.pending = list(result.records)
-            if result.torn_tail_bytes:
-                wal.truncate(self.wal_path(station_id), result.valid_bytes)
+
+            # Corruption history is carried by a JSON sidecar so it stays
+            # queryable across restarts even when the live WAL is compacted.
+            entries = self._load_sidecar(station_id)
+            if result.corrupt_records:
+                quarantine_name = (
+                    f"{station_id}.{datetime.now(timezone.utc):%Y%m%dT%H%M%S%f}.wal"
+                )
+                quarantine_path = os.path.join(self.quarantine_dir, quarantine_name)
+                # 1. keep a durable byte-for-byte copy of the damaged original
+                wal.copy_durable(path, quarantine_path)
+                entries.append(
+                    {
+                        "detected_at": _now_iso(),
+                        "original_wal": os.path.basename(path),
+                        "original_file_size_bytes": result.file_size,
+                        "quarantine_copy": os.path.join(
+                            QUARANTINE_DIR, quarantine_name
+                        ),
+                        "corrupt_records": list(rec.corrupt_records),
+                        "torn_tail_bytes": result.torn_tail_bytes,
+                    }
+                )
+                self._write_sidecar(station_id, entries)
+                # 2. rewrite the live WAL with only the valid records
+                wal.rebuild_compacted(path, result.records)
+                log.warning(
+                    "quarantined corrupt WAL station=%s copy=%s corrupt=%s "
+                    "torn_tail_bytes=%d",
+                    station_id,
+                    quarantine_name,
+                    rec.corrupt_records,
+                    result.torn_tail_bytes,
+                )
+            elif result.torn_tail_bytes:
+                wal.truncate(path, result.scan_offset)
+            rec.corruptions = entries
             log.info(
                 "recovery scan station=%s file_size=%d bytes_read=%d "
-                "valid_bytes=%d torn_tail_bytes=%d records=%d wal_max_version=%d",
+                "valid_bytes=%d torn_tail_bytes=%d records=%d corrupt=%d "
+                "wal_max_version=%d",
                 station_id,
                 result.file_size,
                 result.bytes_read,
                 result.valid_bytes,
                 result.torn_tail_bytes,
                 len(result.records),
+                len(result.corrupt_records),
                 result.max_version,
             )
 
@@ -206,7 +304,9 @@ class Store:
         """Append the whole curve pair to the WAL, fsync, then publish.
 
         The version is assigned and the in-memory state updated only
-        after the record is durably on disk.
+        after the record is durably on disk. The counter starts at the
+        highest version seen on disk (including corrupt record headers),
+        so a version is never reused.
         """
         st = self.get_or_create(station_id)
         async with st.lock:
